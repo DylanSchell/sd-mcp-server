@@ -1,0 +1,86 @@
+# sd-mcp-server configuration.
+#
+# The server is a proxy between MCP clients (LLM harnesses) and a
+# stable-diffusion.cpp backend exposed through an OpenAI-compatible front door
+# (llama-swap). Routing is by `model`: the request body carries a `model` field
+# that llama-swap uses to route to the correct sd.cpp instance.
+
+# Base URL of the OpenAI-compatible front door (llama-swap).
+# For local testing from Docker on macOS, use host.docker.internal.
+base_url: "http://host.docker.internal:8080"
+
+# Optional API key sent as a Bearer token.
+# api_key: "sk-..."
+
+# Directory where generated images are written (and served from).
+output_dir: "/data/outputs"
+
+# Public base URL used to construct asset URLs returned to clients.
+# If empty, relative URLs (/assets/...) are returned.
+asset_base_url: "http://localhost:8080"
+
+# URL path prefix under which the asset server serves generated images.
+asset_prefix: "/assets"
+
+# Model used when a tool call omits `model`.
+default_model: "qwen-image-2.1-turbo"
+
+# HTTP timeout (seconds) for upstream image generation requests.
+timeout_secs: 600
+
+# Default number of images when a tool call omits `n`.
+default_n: 1
+
+# The image models this server can route to.
+models:
+  - name: "z-image-turbo"
+    description: "Z-Image Turbo (text-to-image)"
+    supports_edit: false
+    default_size: "1024x1024"
+    default_format: "png"
+    native_defaults:
+      sample_params:
+        sample_steps: 9
+        guidance:
+          txt_cfg: 1.0
+
+  - name: "qwen-image-2.1-turbo"
+    aliases:
+      - "dall-e-2"
+      - "dall-e-3"
+      - "gpt-image-1"
+    description: "Qwen-Image 2.1 Turbo (text-to-image + edit)"
+    supports_edit: true
+    default_size: "1024x1024"
+    default_format: "png"
+    native_defaults:
+      sample_params:
+        sample_steps: 8
+        sample_method: "euler"
+        guidance:
+          txt_cfg: 1.0
+
+  - name: "qwen-image-2.1"
+    description: "Qwen-Image 2.1 (text-to-image + edit, higher quality)"
+    supports_edit: true
+    default_size: "1024x1024"
+    default_format: "png"
+    native_defaults:
+      sample_params:
+        sample_steps: 20
+        sample_method: "euler"
+        guidance:
+          txt_cfg: 6.0
+
+  - name: "illustrious-realism"
+    description: "Illustrious Realism SDXL (text-to-image + img2img)"
+    supports_edit: true
+    default_size: "1024x1024"
+    default_format: "png"
+    native_defaults:
+      sample_params:
+        sample_steps: 20
+        sample_method: "dpm++2m_sde"
+        scheduler: "karras"
+        guidance:
+          txt_cfg: 4.0

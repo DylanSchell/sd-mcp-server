@@ -1,0 +1,6 @@
+/target
+/data
+/outputs
+config.yaml
+.env
+*.log
