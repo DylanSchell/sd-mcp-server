@@ -4,3 +4,7 @@
 config.yaml
 .env
 *.log
+
+# Tool-generated skill directories (cargo plugin artifacts)
+/.agents/
+/.claude/
