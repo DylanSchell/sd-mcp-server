@@ -51,16 +51,15 @@ impl ServerHandler for SdMcpServer {
         self.find_tool(name)
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
-        async move {
-            let mut result = ListToolsResult::default();
-            result.tools = self.tool_list();
-            Ok(result)
-        }
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult {
+            tools: self.tool_list(),
+            ..Default::default()
+        })
     }
 
     fn call_tool(

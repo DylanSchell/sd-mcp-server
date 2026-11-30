@@ -7,12 +7,7 @@
 //! Configuration is loaded from a YAML file (path via `--config` or the
 //! `SD_MCP_CONFIG` env var).
 
-mod assets;
-mod client;
-mod config;
-mod native;
-mod server;
-mod tools;
+use sd_mcp_server::{assets::AssetStore, client::SdClient, config::Config, server::SdMcpServer, tools::ToolContext};
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -25,14 +20,6 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing::info;
-
-use crate::{
-    assets::AssetStore,
-    client::SdClient,
-    config::Config,
-    server::SdMcpServer,
-    tools::ToolContext,
-};
 
 /// Command-line arguments.
 #[derive(Parser, Debug)]

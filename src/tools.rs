@@ -186,7 +186,7 @@ async fn handle_generate(ctx: &ToolContext, args: Value) -> Result<CallToolResul
     let request = GenerationRequest {
         prompt: final_prompt,
         model: Some(model_name.clone()),
-        n: Some(arg_u32(&args, "n").unwrap_or_else(|| ctx.config.default_n)),
+        n: Some(arg_u32(&args, "n").unwrap_or(ctx.config.default_n)),
         size: arg_string(&args, "size").or_else(|| model.default_size.clone()),
         output_format: arg_string(&args, "output_format").or_else(|| model.default_format.clone()),
         output_compression: arg_u32(&args, "output_compression"),
@@ -222,7 +222,7 @@ async fn handle_edit(ctx: &ToolContext, args: Value) -> Result<CallToolResult> {
         model: model_name.clone(),
         images: vec![image_bytes],
         mask: mask_bytes,
-        n: arg_u32(&args, "n").unwrap_or_else(|| ctx.config.default_n),
+        n: arg_u32(&args, "n").unwrap_or(ctx.config.default_n),
         size: arg_string(&args, "size").or_else(|| model.default_size.clone()),
         output_format: arg_string(&args, "output_format").or_else(|| model.default_format.clone()),
         output_compression: arg_u32(&args, "output_compression"),

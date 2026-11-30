@@ -1,0 +1,338 @@
+//! Integration tests exercising the MCP server against a mock
+//! OpenAI-compatible backend. These run without a live llama-swap.
+//!
+//! A mock backend serves `/v1/images/generations` and `/v1/images/edits`,
+//! returning a tiny valid PNG. The MCP server is started over streamable HTTP
+//! on an ephemeral port; tests drive it with raw JSON-RPC over HTTP.
+
+use axum::{
+    Router,
+    extract::Multipart,
+    routing::{get, post},
+};
+use http::StatusCode;
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use sd_mcp_server::{assets::AssetStore, client::SdClient, config::Config, server::SdMcpServer, tools::ToolContext};
+use serde_json::{Value, json};
+use tower_http::services::ServeDir;
+
+// A 1x1 transparent PNG.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15,
+    0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x62, 0x00, 0x01,
+    0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A mock backend recording the last generation / edit request body.
+#[derive(Clone, Default)]
+struct MockBackend {
+    last_generation_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    last_edit_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl MockBackend {
+    fn router(self) -> Router {
+        let gen_state = self.clone();
+        let edit_state = self.clone();
+        Router::new()
+            .route("/v1/images/generations", post(move |body: axum::body::Bytes| {
+                let s = gen_state.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    *s.last_generation_prompt.lock().unwrap() =
+                        v.get("prompt").and_then(|p| p.as_str()).map(|s| s.to_string());
+                    let resp = json!({
+                        "created": 123,
+                        "output_format": "png",
+                        "data": [{"b64_json": b64(TINY_PNG)}]
+                    });
+                    (StatusCode::OK, axum::Json(resp))
+                }
+            }))
+            .route("/v1/images/edits", post(move |mut multipart: Multipart| {
+                let s = edit_state.clone();
+                async move {
+                    let mut prompt = None;
+                    while let Ok(Some(field)) = multipart.next_field().await {
+                        if field.name() == Some("prompt") {
+                            prompt = field.text().await.ok();
+                        }
+                    }
+                    *s.last_edit_prompt.lock().unwrap() = prompt;
+                    let resp = json!({
+                        "created": 456,
+                        "output_format": "png",
+                        "data": [{"b64_json": b64(TINY_PNG)}]
+                    });
+                    (StatusCode::OK, axum::Json(resp))
+                }
+            }))
+            .route("/health", get(|| async { "ok" }))
+    }
+}
+
+/// Build an MCP server + asset store rooted in a temp dir.
+fn make_context(temp: &std::path::Path) -> ToolContext {
+    let config = Config {
+        base_url: "http://127.0.0.1:9".to_string(), // replaced by mock addr
+        output_dir: temp.join("outputs"),
+        asset_base_url: "http://127.0.0.1:9".to_string(),
+        asset_prefix: "/assets".to_string(),
+        default_model: "qwen-image-2.1-turbo".to_string(),
+        models: vec![
+            sd_mcp_server::config::ModelConfig {
+                name: "qwen-image-2.1-turbo".to_string(),
+                aliases: vec!["dall-e-3".to_string()],
+                supports_edit: true,
+                default_size: Some("512x512".to_string()),
+                default_format: Some("png".to_string()),
+                native_defaults: json!({"sample_params": {"sample_steps": 8}}),
+                description: None,
+            },
+            sd_mcp_server::config::ModelConfig {
+                name: "z-image-turbo".to_string(),
+                aliases: vec![],
+                supports_edit: false,
+                default_size: None,
+                default_format: None,
+                native_defaults: Value::Null,
+                description: None,
+            },
+        ],
+        ..Config::default()
+    };
+    let client = SdClient::new(&config).expect("client");
+    let assets = AssetStore::new(
+        config.output_dir.clone(),
+        config.asset_base_url.clone(),
+        config.asset_prefix.clone(),
+    )
+    .expect("asset store");
+    ToolContext { config, client, assets }
+}
+
+/// Start the mock backend and return its base URL.
+async fn start_mock() -> (MockBackend, String) {
+    let backend = MockBackend::default();
+    let router = backend.clone().router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (backend, format!("http://{}", addr))
+}
+
+/// Start the MCP server and return its base URL. The asset base URL is set
+/// to the MCP server itself so returned asset URLs are fetchable.
+async fn start_mcp(temp: &std::path::Path, upstream: &str) -> String {
+    let mut config = make_context(temp);
+    config.config.base_url = upstream.to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mcp_base = format!("http://{}", addr);
+
+    // asset_base_url points at the MCP server itself so URLs are fetchable.
+    config.config.asset_base_url = mcp_base.clone();
+    let ctx = ToolContext {
+        config: config.config.clone(),
+        client: SdClient::new(&config.config).unwrap(),
+        assets: AssetStore::new(
+            config.config.output_dir.clone(),
+            config.config.asset_base_url.clone(),
+            config.config.asset_prefix.clone(),
+        )
+        .unwrap(),
+    };
+    let mcp_service: StreamableHttpService<SdMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            {
+                let ctx = ctx.clone();
+                move || Ok(SdMcpServer::new(ctx.clone()))
+            },
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                .with_json_response(true)
+                .with_legacy_session_mode(false),
+        );
+
+    let asset_dir = ctx.assets.output_dir().to_path_buf();
+    let router = Router::new()
+        .nest_service("/mcp", mcp_service)
+        .nest_service("/assets", ServeDir::new(asset_dir))
+        .route("/health", get(|| async { "ok" }));
+
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    mcp_base
+}
+
+/// Send one JSON-RPC request over streamable HTTP and return the result JSON.
+async fn rpc(base: &str, request: Value) -> Value {
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.bytes().await.unwrap();
+    assert!(status.is_success(), "HTTP {status}: {}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body);
+    // Streamable HTTP may return SSE lines; parse the first JSON object.
+    let json_str = text
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or(&text);
+    serde_json::from_str(json_str.trim_start_matches("data: ")).unwrap()
+}
+
+#[tokio::test]
+async fn initialize_and_list_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let init = rpc(&base, json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}
+    })).await;
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    let list = rpc(&base, json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/list","params":{}
+    })).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"generate_image"));
+    assert!(names.contains(&"edit_image"));
+    assert!(names.contains(&"list_models"));
+    drop(mock);
+}
+
+#[tokio::test]
+async fn generate_image_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let call = rpc(&base, json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"generate_image","arguments":{"prompt":"a cat","model":"qwen-image-2.1-turbo"}}
+    })).await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+
+    let text = call["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("Generated 1 image(s)"), "{text}");
+    let url = text.lines().nth(1).unwrap().to_string();
+
+    // The asset must be fetchable from the MCP server.
+    let client = reqwest::Client::new();
+    let img = client.get(&url).send().await.unwrap();
+    assert!(img.status().is_success());
+    let bytes = img.bytes().await.unwrap();
+    assert_eq!(bytes.as_ref(), TINY_PNG);
+
+    // The backend received the prompt (with native defaults embedded).
+    let prompt = mock.last_generation_prompt.lock().unwrap().clone().unwrap();
+    assert!(prompt.contains("a cat"), "{prompt}");
+    assert!(prompt.contains("sample_steps"), "{prompt}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn edit_image_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    // First generate a source image to get a real asset URL.
+    let gen = rpc(&base, json!({
+        "jsonrpc":"2.0","id":4,"method":"tools/call",
+        "params":{"name":"generate_image","arguments":{"prompt":"a cat","model":"qwen-image-2.1-turbo"}}
+    })).await;
+    let src_url = gen["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_string();
+
+    // Now edit it, passing the asset URL as the source image.
+    let edit = rpc(&base, json!({
+        "jsonrpc":"2.0","id":5,"method":"tools/call",
+        "params":{"name":"edit_image","arguments":{
+            "prompt":"make it a dog","model":"qwen-image-2.1-turbo","image": src_url
+        }}
+    })).await;
+    assert_eq!(edit["result"]["isError"], false, "{edit}");
+
+    let text = edit["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("Generated 1 image(s)"), "{text}");
+    let out_url = text.lines().nth(1).unwrap().to_string();
+
+    let client = reqwest::Client::new();
+    let img = client.get(&out_url).send().await.unwrap();
+    assert!(img.status().is_success());
+
+    // Backend received the edit prompt.
+    let prompt = mock.last_edit_prompt.lock().unwrap().clone().unwrap();
+    assert!(prompt.contains("make it a dog"), "{prompt}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn edit_rejected_for_non_edit_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let edit = rpc(&base, json!({
+        "jsonrpc":"2.0","id":6,"method":"tools/call",
+        "params":{"name":"edit_image","arguments":{
+            "prompt":"x","model":"z-image-turbo","image":"http://example.com/a.png"
+        }}
+    })).await;
+    assert_eq!(edit["result"]["isError"], true, "{edit}");
+    let text = edit["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("does not support image editing"), "{text}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn list_models_tool() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let call = rpc(&base, json!({
+        "jsonrpc":"2.0","id":7,"method":"tools/call",
+        "params":{"name":"list_models","arguments":{}}
+    })).await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    let text = call["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("qwen-image-2.1-turbo"), "{text}");
+    assert!(text.contains("z-image-turbo"), "{text}");
+    drop(mock);
+}
+
+

@@ -1,0 +1,15 @@
+services:
+  sd-mcp-server:
+    build: .
+    image: sd-mcp-server:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    # Allow the container to reach a llama-swap running on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Mount a directory containing config.yaml and an outputs subdir.
+      - ./data:/data
+    environment:
+      SD_MCP_CONFIG: /data/config.yaml
