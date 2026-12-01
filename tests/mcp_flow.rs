@@ -18,14 +18,17 @@ use sd_mcp_server::{assets::AssetStore, client::SdClient, config::Config, server
 use serde_json::{Value, json};
 use tower_http::services::ServeDir;
 
-// A 1x1 transparent PNG.
-const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15,
-    0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x62, 0x00, 0x01,
-    0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-];
+/// A valid small PNG used as the mock backend's output. Generated at runtime
+/// so every decoder (including the thumbnail path) accepts it.
+fn mock_png() -> Vec<u8> {
+    use image::ImageEncoder;
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([120, 160, 220]));
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(img.as_raw(), 64, 64, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    png
+}
 
 fn b64(bytes: &[u8]) -> String {
     use base64::Engine;
@@ -53,7 +56,7 @@ impl MockBackend {
                     let resp = json!({
                         "created": 123,
                         "output_format": "png",
-                        "data": [{"b64_json": b64(TINY_PNG)}]
+                        "data": [{"b64_json": b64(&mock_png())}]
                     });
                     (StatusCode::OK, axum::Json(resp))
                 }
@@ -71,7 +74,7 @@ impl MockBackend {
                     let resp = json!({
                         "created": 456,
                         "output_format": "png",
-                        "data": [{"b64_json": b64(TINY_PNG)}]
+                        "data": [{"b64_json": b64(&mock_png())}]
                     });
                     (StatusCode::OK, axum::Json(resp))
                 }
@@ -249,7 +252,22 @@ async fn generate_image_end_to_end() {
     let img = client.get(&url).send().await.unwrap();
     assert!(img.status().is_success());
     let bytes = img.bytes().await.unwrap();
-    assert_eq!(bytes.as_ref(), TINY_PNG);
+    assert_eq!(bytes.as_ref(), mock_png().as_slice());
+
+    // An inline image block (JPEG thumbnail) should be present for terminal
+    // previews.
+    let inline = call["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "image");
+    let inline = inline.expect("expected an inline image block");
+    assert_eq!(inline["mimeType"], "image/jpeg");
+    let b64 = inline["data"].as_str().unwrap();
+    // Decode and confirm it is a JPEG (magic bytes).
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    assert_eq!(&decoded[..2], &[0xff, 0xd8]);
 
     // The backend received the prompt (with native defaults embedded).
     let prompt = mock.last_generation_prompt.lock().unwrap().clone().unwrap();

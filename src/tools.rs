@@ -6,12 +6,14 @@
 //!   - `list_models`     — list the image models this server can route to
 //!
 //! Results carry asset **URLs** (served by the HTTP asset server) and MCP
-//! resource links — never inline base64 — to keep the LLM context small.
+//! resource links for the full-resolution image, plus a small inline JPEG
+//! thumbnail (`image` content block, <=256px) so terminal-rendering clients
+//! can show a preview without the model ingesting the full base64 payload.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use rmcp::model::{CallToolResult, ContentBlock, Resource, TextContent, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, ImageContent, Resource, TextContent, Tool};
 use serde_json::{Value, json};
 
 use crate::{
@@ -258,13 +260,21 @@ fn handle_list_models(ctx: &ToolContext, _args: Value) -> Result<CallToolResult>
 // Response assembly
 // ---------------------------------------------------------------------------
 
-/// Turn a backend image response into an MCP result. Writes each image to the
-/// asset store and returns a text summary plus resource links. Never embeds
-/// base64.
+/// Turn a backend image response into an MCP result.
+///
+/// For each image it:
+///   - writes the full-resolution image to the asset store (returned as a
+///     resource link + URL in the text summary), and
+///   - attaches a small inline `image` content block (a JPEG thumbnail scaled
+///     to fit `THUMBNAIL_MAX_DIM`, preserving aspect ratio) so terminal-rendering
+///     clients can show a preview without ingesting the full base64 payload.
+///
+/// The full image is always available by URL; the thumbnail is only a preview.
 async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageResponse) -> CallToolResult {
     let format = resp.output_format.clone().unwrap_or_else(|| "png".to_string());
     let mut contents: Vec<ContentBlock> = Vec::new();
     let mut links: Vec<Resource> = Vec::new();
+    let mut previews: Vec<Vec<u8>> = Vec::new();
 
     for (idx, item) in resp.data.iter().enumerate() {
         // Prefer b64_json; fall back to a url if the backend returned one.
@@ -284,6 +294,14 @@ async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageRespon
         } else {
             return error_result(format!("image {idx} had no data"));
         };
+
+        // Build the inline preview (JPEG thumbnail) before we move `bytes`.
+        match crate::thumbnail::make_thumbnail(&bytes) {
+            Ok((thumb, _w, _h)) => previews.push(thumb),
+            Err(e) => {
+                tracing::warn!(index = idx, "failed to build thumbnail: {e}");
+            }
+        }
 
         let ext = if format == "jpeg" { "jpg" } else { &format };
         match ctx.assets.store(&bytes, ext).await {
@@ -313,19 +331,24 @@ async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageRespon
         contents.push(ContentBlock::ResourceLink(r));
     }
 
-    // Note: structured content is intentionally omitted. The resource links
-    // and text summary carry everything; structured content would only add
-    // JSON bloat to the LLM context.
-    let _ = json!({
-        "images": url_list,
-        "format": format,
-    });
+    // Attach inline JPEG previews so terminal-rendering clients can show the
+    // image. These are small (<=256x256) and kept last so text/links come first.
+    for thumb in previews {
+        let data = base64_encode(&thumb);
+        contents.push(ContentBlock::Image(ImageContent::new(data, "image/jpeg")));
+    }
 
     CallToolResult::success(contents)
 }
 
 fn error_result(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::Text(TextContent::new(message))])
+}
+
+/// Base64-encode bytes (for inline image content blocks).
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 // ---------------------------------------------------------------------------

@@ -12,4 +12,5 @@ pub mod client;
 pub mod config;
 pub mod native;
 pub mod server;
+pub mod thumbnail;
 pub mod tools;
