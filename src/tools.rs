@@ -6,8 +6,8 @@
 //!   - `list_models`     — list the image models this server can route to
 //!
 //! Results carry asset **URLs** (served by the HTTP asset server) and MCP
-//! resource links for the full-resolution image, plus a small inline JPEG
-//! thumbnail (`image` content block, <=256px) so terminal-rendering clients
+//! resource links for the full-resolution image, plus an inline JPEG preview
+//! (`image` content block, full resolution) so terminal-rendering clients
 //! can show a preview without the model ingesting the full base64 payload.
 
 use std::sync::Arc;
@@ -265,11 +265,12 @@ fn handle_list_models(ctx: &ToolContext, _args: Value) -> Result<CallToolResult>
 /// For each image it:
 ///   - writes the full-resolution image to the asset store (returned as a
 ///     resource link + URL in the text summary), and
-///   - attaches a small inline `image` content block (a JPEG thumbnail scaled
-///     to fit `THUMBNAIL_MAX_DIM`, preserving aspect ratio) so terminal-rendering
-///     clients can show a preview without ingesting the full base64 payload.
+///   - attaches an inline `image` content block (a JPEG re-encode at the
+///     image's full resolution) so terminal-rendering clients can show the
+///     image without fetching the URL. JPEG keeps the base64 payload smaller
+///     than the original PNG.
 ///
-/// The full image is always available by URL; the thumbnail is only a preview.
+/// The full image is always available by URL; the preview is an inline copy.
 async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageResponse) -> CallToolResult {
     let format = resp.output_format.clone().unwrap_or_else(|| "png".to_string());
     let mut contents: Vec<ContentBlock> = Vec::new();
@@ -295,11 +296,11 @@ async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageRespon
             return error_result(format!("image {idx} had no data"));
         };
 
-        // Build the inline preview (JPEG thumbnail) before we move `bytes`.
-        match crate::thumbnail::make_thumbnail(&bytes) {
-            Ok((thumb, _w, _h)) => previews.push(thumb),
+        // Build the inline preview (full-resolution JPEG) before we move `bytes`.
+        match crate::thumbnail::make_preview(&bytes) {
+            Ok((preview, _w, _h)) => previews.push(preview),
             Err(e) => {
-                tracing::warn!(index = idx, "failed to build thumbnail: {e}");
+                tracing::warn!(index = idx, "failed to build preview: {e}");
             }
         }
 
@@ -332,7 +333,7 @@ async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageRespon
     }
 
     // Attach inline JPEG previews so terminal-rendering clients can show the
-    // image. These are small (<=256x256) and kept last so text/links come first.
+    // image. They are full-resolution JPEGs and kept last so text/links come first.
     for thumb in previews {
         let data = base64_encode(&thumb);
         contents.push(ContentBlock::Image(ImageContent::new(data, "image/jpeg")));

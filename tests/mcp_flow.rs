@@ -254,8 +254,8 @@ async fn generate_image_end_to_end() {
     let bytes = img.bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), mock_png().as_slice());
 
-    // An inline image block (JPEG thumbnail) should be present for terminal
-    // previews.
+    // An inline image block (full-resolution JPEG preview) should be present
+    // for terminal previews.
     let inline = call["result"]["content"]
         .as_array()
         .unwrap()

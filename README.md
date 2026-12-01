@@ -24,11 +24,12 @@ the generated images.
   prompt extension: `steps`, `seed`, `cfg_scale`, `sampler`, `scheduler`,
   `negative_prompt`, `strength`, and `lora`.
 - **Asset server** serves generated images over HTTP. Tool results return the
-  full-resolution image as an asset **URL** and MCP resource link, plus a small
-  **inline JPEG thumbnail** (`image` content block, max 256×256, aspect
-  preserved) so terminal-rendering clients can show a preview without the
-  model ingesting the full base64 payload. Thumbnails are JPEG, not webp
-  (webp can cause issues with llama.cpp backends).
+  full-resolution image as an asset **URL** and MCP resource link, plus an
+  **inline JPEG preview** (`image` content block) at the image's **full
+  resolution** so terminal-rendering clients can show it without the model
+  fetching the URL. JPEG re-encoding keeps the base64 payload smaller than the
+  original PNG. Previews are JPEG, not webp (webp can cause issues with
+  llama.cpp backends).
 - **YAML config** with per-model defaults and native parameter defaults.
 - **arm64 Docker image** for NAS deployment.
 
