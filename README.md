@@ -63,6 +63,7 @@ Key fields:
 | `default_model` | Model used when a tool call omits `model` |
 | `timeout_secs` | Upstream request timeout (default 600) |
 | `models[]` | Per-model: `name`, `aliases`, `supports_edit`, `default_size`, `default_format`, `native_defaults`, `description` |
+| `allowed_hosts` | Allowed `Host` header values for `/mcp`. Defaults to the loopback set (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`). Entries may be hostnames or `host:port` (e.g. `omv.schell.io`, `omv.schell.io:8084`). An **empty list disables the check** (any Host allowed) — useful behind a reverse proxy.
 
 ## Run
 
@@ -75,6 +76,12 @@ SD_MCP_CONFIG=./config.yaml ./target/release/sd-mcp-server
 
 The MCP endpoint is at `http://localhost:8080/mcp` and the asset server at
 `http://localhost:8080/assets/`.
+
+By default the `/mcp` endpoint only accepts requests whose `Host` header is
+loopback (`localhost`/`127.0.0.1`/`0.0.0.0`/`[::1]`). To reach it by hostname
+or IP (e.g. `omv.schell.io:8084` or a LAN IP), list those authorities under
+`allowed_hosts`, or set `allowed_hosts: []` to allow any Host (e.g. when a
+reverse proxy rewrites the Host header).
 
 ### Docker (arm64 NAS)
 

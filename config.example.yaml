@@ -22,6 +22,18 @@ asset_base_url: "http://localhost:8080"
 # URL path prefix under which the asset server serves generated images.
 asset_prefix: "/assets"
 
+# Allowed `Host` header values for the /mcp endpoint. Requests with a Host not
+# in this list get a 403. Entries may be hostnames or `host:port` authorities.
+# Default is the loopback set below. Set to an empty list ([]) to allow any
+# Host — useful behind a reverse proxy that rewrites the Host header.
+# allowed_hosts:
+#   - "localhost"
+#   - "127.0.0.1"
+#   - "0.0.0.0"
+#   - "[::1]"
+#   - "omv.schell.io"
+#   - "omv.schell.io:8084"
+
 # Model used when a tool call omits `model`.
 default_model: "qwen-image-2.1-turbo"
 

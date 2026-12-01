@@ -51,6 +51,14 @@ pub struct Config {
     /// Number of images to generate when a tool call omits `n`.
     #[serde(default = "default_n")]
     pub default_n: u32,
+
+    /// Allowed `Host` header values for the MCP endpoint. Requests with a Host
+    /// not in this list get a 403. Entries may be hostnames or `host:port`
+    /// authorities (e.g. `omv.schell.io`, `omv.schell.io:8084`).
+    /// An **empty list disables the check** and allows any Host — useful behind
+    /// a reverse proxy that rewrites the Host header.
+    #[serde(default = "default_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
 }
 
 fn default_output_dir() -> PathBuf {
@@ -64,6 +72,9 @@ fn default_timeout_secs() -> u64 {
 }
 fn default_n() -> u32 {
     1
+}
+fn default_allowed_hosts() -> Vec<String> {
+    vec!["localhost".into(), "127.0.0.1".into(), "0.0.0.0".into(), "[::1]".into()]
 }
 
 /// Per-model configuration.
@@ -110,6 +121,7 @@ impl Default for Config {
             timeout_secs: default_timeout_secs(),
             models: Vec::new(),
             default_n: default_n(),
+            allowed_hosts: default_allowed_hosts(),
         }
     }
 }

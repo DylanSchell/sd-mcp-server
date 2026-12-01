@@ -46,6 +46,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let config = Config::load(&args.config)?;
     info!(base_url = %config.base_url, models = config.models.len(), "loaded config");
+    // Take `allowed_hosts` before `config` is moved into the tool context.
+    let allowed_hosts = config.allowed_hosts.clone();
 
     let client = SdClient::new(&config)?;
     let assets = AssetStore::new(
@@ -66,10 +68,16 @@ async fn main() -> Result<()> {
 
     let cancellation = CancellationToken::new();
     let mcp_config = StreamableHttpServerConfig::default()
-        .with_allowed_hosts(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"])
         .with_json_response(true)
         .with_legacy_session_mode(false)
         .with_cancellation_token(cancellation.clone());
+    // An empty `allowed_hosts` disables Host validation (any Host accepted).
+    let mcp_config = if allowed_hosts.is_empty() {
+        mcp_config.disable_allowed_hosts()
+    } else {
+        info!(hosts = ?allowed_hosts, "allowed hosts");
+        mcp_config.with_allowed_hosts(allowed_hosts)
+    };
 
     // The MCP service factory creates a fresh server per session.
     let mcp_service: StreamableHttpService<SdMcpServer, LocalSessionManager> =
