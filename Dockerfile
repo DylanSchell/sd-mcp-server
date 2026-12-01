@@ -1,7 +1,8 @@
 # Build stage — BuildKit cache mounts keep the cargo registry and target dir
 # across rebuilds, so incremental builds are fast and no placeholder source is
-# needed.
-FROM --platform=linux/arm64 rust:1.100-slim AS build
+# needed. The platform is injected by buildx (defaults to the host arch if
+# building directly).
+FROM rust:1.100-slim AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -18,7 +19,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Runtime stage — a minimal image for the NAS. `rust:*-slim` builds against a
 # newer glibc than bookworm, so use trixie (GLIBC 2.41) to match.
-FROM --platform=linux/arm64 debian:trixie-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
