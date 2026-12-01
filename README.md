@@ -23,8 +23,12 @@ the generated images.
 - **Native sd.cpp controls** via the `<sd_cpp_extra_args>{...}</sd_cpp_extra_args>`
   prompt extension: `steps`, `seed`, `cfg_scale`, `sampler`, `scheduler`,
   `negative_prompt`, `strength`, and `lora`.
-- **Asset server** serves generated images over HTTP and returns **URLs** (and
-  MCP resource links) — never inline base64 — keeping the LLM context clean.
+- **Asset server** serves generated images over HTTP. Tool results return the
+  full-resolution image as an asset **URL** and MCP resource link, plus a small
+  **inline JPEG thumbnail** (`image` content block, max 256×256, aspect
+  preserved) so terminal-rendering clients can show a preview without the
+  model ingesting the full base64 payload. Thumbnails are JPEG, not webp
+  (webp can cause issues with llama.cpp backends).
 - **YAML config** with per-model defaults and native parameter defaults.
 - **arm64 Docker image** for NAS deployment.
 
