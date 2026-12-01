@@ -195,7 +195,7 @@ async fn handle_generate(ctx: &ToolContext, args: Value) -> Result<CallToolResul
     };
 
     let resp = ctx.client.generate(&request).await?;
-    Ok(result_from_images(ctx, &resp).await)
+    Ok(result_from_images(ctx, &resp, &prompt).await)
 }
 
 async fn handle_edit(ctx: &ToolContext, args: Value) -> Result<CallToolResult> {
@@ -231,7 +231,7 @@ async fn handle_edit(ctx: &ToolContext, args: Value) -> Result<CallToolResult> {
     };
 
     let resp = ctx.client.edit(&request).await?;
-    Ok(result_from_images(ctx, &resp).await)
+    Ok(result_from_images(ctx, &resp, &prompt).await)
 }
 
 fn handle_list_models(ctx: &ToolContext, _args: Value) -> Result<CallToolResult> {
@@ -264,14 +264,17 @@ fn handle_list_models(ctx: &ToolContext, _args: Value) -> Result<CallToolResult>
 ///
 /// For each image it:
 ///   - writes the full-resolution image to the asset store (returned as a
-///     resource link + URL in the text summary), and
+///     resource link + markdown-embedded URL in the text summary), and
 ///   - attaches an inline `image` content block (a JPEG re-encode at the
 ///     image's full resolution) so terminal-rendering clients can show the
 ///     image without fetching the URL. JPEG keeps the base64 payload smaller
 ///     than the original PNG.
 ///
+/// The summary text block carries the raw prompt that produced the images
+/// plus a markdown inline-embed link (`![…](url)`) per asset, so clients that
+/// render markdown but not image content blocks can still display the result.
 /// The full image is always available by URL; the preview is an inline copy.
-async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageResponse) -> CallToolResult {
+async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageResponse, prompt: &str) -> CallToolResult {
     let format = resp.output_format.clone().unwrap_or_else(|| "png".to_string());
     let mut contents: Vec<ContentBlock> = Vec::new();
     let mut links: Vec<Resource> = Vec::new();
@@ -319,12 +322,17 @@ async fn result_from_images(ctx: &ToolContext, resp: &crate::client::ImageRespon
     }
 
     let url_list: Vec<String> = links.iter().map(|r| r.uri.as_str().to_string()).collect();
-    let summary = format!(
-        "Generated {} image(s) in {}.\n{}",
-        url_list.len(),
-        format,
-        url_list.join("\n")
-    );
+
+    // One summary text block: header, the raw prompt, then a markdown
+    // inline-embed link per image so markdown-rendering clients can show the
+    // result without parsing the image content blocks.
+    let mut summary = format!("Generated {} image(s) in {}.", url_list.len(), format);
+    if !prompt.trim().is_empty() {
+        summary.push_str(&format!("\nPrompt: {prompt}"));
+    }
+    for (idx, url) in url_list.iter().enumerate() {
+        summary.push_str(&format!("\n![Generated image {}]({url})", idx + 1));
+    }
     contents.push(ContentBlock::Text(TextContent::new(summary)));
 
     // Attach resource links so clients can fetch the images by URI.

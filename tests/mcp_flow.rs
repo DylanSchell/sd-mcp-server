@@ -35,6 +35,15 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Extract the URL from a markdown inline-embed link of the form
+/// `![alt](url)`, returning the first one found in `text`.
+fn markdown_image_url(text: &str) -> Option<String> {
+    let start = text.find("![")? + 2;
+    let open = text[start..].find("](")? + start;
+    let close = text[open + 2..].find(')')? + open + 2;
+    Some(text[open + 2..close].to_string())
+}
+
 /// A mock backend recording the last generation / edit request body.
 #[derive(Clone, Default)]
 struct MockBackend {
@@ -245,7 +254,10 @@ async fn generate_image_end_to_end() {
 
     let text = call["result"]["content"][0]["text"].as_str().unwrap().to_string();
     assert!(text.contains("Generated 1 image(s)"), "{text}");
-    let url = text.lines().nth(1).unwrap().to_string();
+    // The prompt is echoed back in the summary text block.
+    assert!(text.contains("Prompt: a cat"), "{text}");
+    // A markdown inline-embed link is present; extract the URL from it.
+    let url = markdown_image_url(&text).expect("expected a markdown image embed");
 
     // The asset must be fetchable from the MCP server.
     let client = reqwest::Client::new();
@@ -287,13 +299,8 @@ async fn edit_image_end_to_end() {
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"generate_image","arguments":{"prompt":"a cat","model":"qwen-image-2.1-turbo"}}
     })).await;
-    let src_url = gen["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .nth(1)
-        .unwrap()
-        .to_string();
+    let src_url = markdown_image_url(gen["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("expected a markdown image embed");
 
     // Now edit it, passing the asset URL as the source image.
     let edit = rpc(&base, json!({
@@ -306,7 +313,9 @@ async fn edit_image_end_to_end() {
 
     let text = edit["result"]["content"][0]["text"].as_str().unwrap().to_string();
     assert!(text.contains("Generated 1 image(s)"), "{text}");
-    let out_url = text.lines().nth(1).unwrap().to_string();
+    // The edit prompt is echoed back.
+    assert!(text.contains("Prompt: make it a dog"), "{text}");
+    let out_url = markdown_image_url(&text).expect("expected a markdown image embed");
 
     let client = reqwest::Client::new();
     let img = client.get(&out_url).send().await.unwrap();
