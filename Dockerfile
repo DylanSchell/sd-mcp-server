@@ -14,7 +14,10 @@ WORKDIR /app
 # preserved via the cache mounts below.
 COPY . .
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# The registry cache is shared across the concurrent multi-platform builds
+# (amd64 + arm64). `sharing=locked` serializes access so they don't race
+# unpacking the same crate (e.g. `File exists` on .cargo-ok).
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     cargo build --release
 
 # Runtime stage — a minimal image for the NAS. `rust:*-slim` builds against a
