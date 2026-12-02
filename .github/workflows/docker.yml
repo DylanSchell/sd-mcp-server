@@ -10,11 +10,65 @@ env:
   IMAGE: ghcr.io/dylanschell/sd-mcp-server
 
 jobs:
+  # Clean up stale GHCR images BEFORE building. Runs first so the previous
+  # build's intermediate per-platform images (sha-<sha>-amd64/-arm64) are pruned
+  # before the build legs re-push fresh ones, and old merged versions are kept
+  # to the newest KEEP. Because this runs at the START of a build, the
+  # :latest/:main created at the END of this build stays valid until the NEXT
+  # build's cleanup runs — images are only unavailable during a build and
+  # intermediates never accumulate. (The old separate cleanup.yml workflow was
+  # removed: it pruned intermediates AFTER the build, orphaning :latest/:main
+  # with dangling `manifest unknown` references.)
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Prune stale intermediate and old merged images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: sd-mcp-server
+          KEEP: 5
+        run: |
+          set -euo pipefail
+          versions=$(mktemp)
+          gh api --paginate \
+            -H "Accept: application/vnd.github+json" \
+            "/user/packages/container/${PACKAGE}/versions?per_page=100" \
+            | jq -r '.[] | [.id, .created_at, (.metadata.container.tags // [] | join(","))] | @tsv' >> "$versions"
+          # 1. Delete intermediate per-platform images (always re-pushed below).
+          while IFS=$'\t' read -r id created tags; do
+            case "$tags" in
+              *-amd64|*-arm64)
+                echo "Deleting intermediate ${id} (${created}) tags=[${tags}]"
+                gh api --method DELETE \
+                  -H "Accept: application/vnd.github+json" \
+                  "/user/packages/container/${PACKAGE}/versions/${id}" \
+                  || echo "  ! failed to delete ${id}"
+                ;;
+            esac
+          done < "$versions"
+          # 2. Prune old merged versions, keeping the newest KEEP.
+          sort -r -k2,2 "$versions" \
+            | grep -vE '\-(amd64|arm64)$' \
+            | tail -n +$((KEEP + 1)) \
+            | while IFS=$'\t' read -r id created tags; do
+                echo "Deleting old merged ${id} (${created}) tags=[${tags}]"
+                gh api --method DELETE \
+                  -H "Accept: application/vnd.github+json" \
+                  "/user/packages/container/${PACKAGE}/versions/${id}" \
+                  || echo "  ! failed to delete ${id}"
+              done
+          rm -f "$versions"
+          echo "Cleanup complete."
+
   # Build each platform natively on its matching runner. arm64 uses the free
   # GitHub-hosted arm64 runner (ubuntu-24.04-arm) instead of QEMU emulation,
   # which is the main bottleneck on the slow free runners. Each leg pushes a
   # platform-specific tag that the merge job combines into one multi-arch image.
   build:
+    needs: cleanup
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
