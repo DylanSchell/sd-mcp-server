@@ -43,6 +43,12 @@ timeout_secs: 600
 # Default number of images when a tool call omits `n`.
 default_n: 1
 
+# How long (seconds) a LoRA listing from `list_loras` stays cached per model.
+# Discovery is routed by llama-swap as an inference request, so a cold model is
+# loaded to answer it; the cache keeps repeat calls free. Set to 0 to always
+# query the backend.
+lora_cache_ttl_secs: 60
+
 # The image models this server can route to.
 models:
   - name: "z-image-turbo"
@@ -65,6 +71,24 @@ models:
     supports_edit: true
     default_size: "1024x1024"
     default_format: "png"
+
+    # The directory sd-server lists LoRAs from (its `--lora-model-dir`).
+    # `GET /sdapi/v1/loras` reports paths *relative* to this directory, but at
+    # request time sd-server resolves relative paths against its own working
+    # directory and answers HTTP 500 `file model read denied` for ones it
+    # cannot reach. Setting this makes the server send absolute paths.
+    lora_dir: "/models/lora/qwen-image"
+
+    # LoRAs applied to every generation on this model. A tool call that
+    # supplies `lora` replaces these; `lora: []` means "none". Paths may be
+    # absolute or relative to `lora_dir`.
+    default_loras:
+      - path: "style.safetensors"
+        multiplier: 0.6
+      # - path: "/abs/always-on-faces.safetensors"
+      #   multiplier: 1.0
+      #   is_high_noise: false
+
     native_defaults:
       sample_params:
         sample_steps: 8

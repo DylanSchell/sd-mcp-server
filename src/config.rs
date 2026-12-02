@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::native::Lora;
+
 /// Top-level configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -52,6 +54,12 @@ pub struct Config {
     #[serde(default = "default_n")]
     pub default_n: u32,
 
+    /// Seconds that a per-model LoRA listing (discovered via
+    /// `GET /sdapi/v1/loras`) stays cached. `0` disables caching so every
+    /// `list_loras` call re-queries the backend.
+    #[serde(default = "default_lora_cache_ttl_secs")]
+    pub lora_cache_ttl_secs: u64,
+
     /// Allowed `Host` header values for the MCP endpoint. Requests with a Host
     /// not in this list get a 403. Entries may be hostnames or `host:port`
     /// authorities (e.g. `omv.schell.io`, `omv.schell.io:8084`).
@@ -73,12 +81,15 @@ fn default_timeout_secs() -> u64 {
 fn default_n() -> u32 {
     1
 }
+fn default_lora_cache_ttl_secs() -> u64 {
+    60
+}
 fn default_allowed_hosts() -> Vec<String> {
     vec!["localhost".into(), "127.0.0.1".into(), "0.0.0.0".into(), "[::1]".into()]
 }
 
 /// Per-model configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelConfig {
     /// Canonical model id sent to llama-swap (and used to route).
     pub name: String,
@@ -107,6 +118,22 @@ pub struct ModelConfig {
     /// Optional human-readable description surfaced in tool schemas.
     #[serde(default)]
     pub description: Option<String>,
+
+    /// Directory the backend loads LoRAs from (its `--lora-model-dir`).
+    ///
+    /// `GET /sdapi/v1/loras` reports LoRA paths *relative* to this directory,
+    /// but sd-server resolves relative paths against its own working directory
+    /// and rejects the ones it cannot reach with `file model read denied`.
+    /// Setting `lora_dir` lets this server rewrite relative paths — both
+    /// discovered and configured ones — to the absolute form sd-server accepts.
+    #[serde(default)]
+    pub lora_dir: Option<String>,
+
+    /// LoRAs applied to every generation on this model. An explicit `lora`
+    /// argument in a tool call **replaces** these; `lora: []` means "none".
+    /// Paths may be absolute or relative to `lora_dir`.
+    #[serde(default)]
+    pub default_loras: Vec<Lora>,
 }
 
 impl Default for Config {
@@ -121,6 +148,7 @@ impl Default for Config {
             timeout_secs: default_timeout_secs(),
             models: Vec::new(),
             default_n: default_n(),
+            lora_cache_ttl_secs: default_lora_cache_ttl_secs(),
             allowed_hosts: default_allowed_hosts(),
         }
     }
@@ -150,6 +178,20 @@ impl Config {
         for m in &self.models {
             if seen.insert(m.name.clone(), ()).is_some() {
                 anyhow::bail!("duplicate model name `{}`", m.name);
+            }
+            // Relative LoRA paths only reach sd-server if we can absolutize
+            // them, which needs `lora_dir`. Warn instead of failing so existing
+            // setups (where a relative path happens to resolve) keep working.
+            if m.lora_dir.is_none()
+                && m.default_loras
+                    .iter()
+                    .any(|l| !l.path.starts_with('/') && !native_lora_is_absolute(&l.path))
+            {
+                tracing::warn!(
+                    model = %m.name,
+                    "model has relative `default_loras` but no `lora_dir`; \
+                     sd-server may reject them with `file model read denied`"
+                );
             }
         }
         Ok(())
@@ -186,6 +228,14 @@ impl Config {
     }
 }
 
+/// True for Windows drive-letter / UNC LoRA paths (see
+/// [`crate::native::resolve_lora_path`], which owns the canonical rule).
+fn native_lora_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with("\\\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,10 +249,9 @@ mod tests {
                 name: "qwen-image-2.1-turbo".into(),
                 aliases: vec!["dall-e-3".into()],
                 supports_edit: true,
-                default_size: None,
-                default_format: None,
                 native_defaults: Value::Null,
                 description: None,
+                ..Default::default()
             }],
             ..Config::default()
         };
@@ -212,5 +261,40 @@ mod tests {
         );
         assert_eq!(c.default_model().unwrap().name, "qwen-image-2.1-turbo");
         assert!(c.resolve_model("nope").is_none());
+    }
+
+    #[test]
+    fn lora_config_defaults_when_absent() {
+        let yaml = "\
+base_url: http://x
+models:
+  - name: m1
+";
+        let c: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(c.models[0].lora_dir.is_none());
+        assert!(c.models[0].default_loras.is_empty());
+        assert_eq!(c.lora_cache_ttl_secs, 60);
+    }
+
+    #[test]
+    fn lora_config_parses() {
+        let yaml = "\
+base_url: http://x
+lora_cache_ttl_secs: 300
+models:
+  - name: m1
+    lora_dir: /data/loras
+    default_loras:
+      - path: style.safetensors
+        multiplier: 0.7
+      - path: /abs/faces.safetensors
+";
+        let c: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(c.lora_cache_ttl_secs, 300);
+        assert_eq!(c.models[0].lora_dir.as_deref(), Some("/data/loras"));
+        assert_eq!(c.models[0].default_loras.len(), 2);
+        assert_eq!(c.models[0].default_loras[0].multiplier, 0.7);
+        // multiplier defaults to 1.0 when omitted.
+        assert_eq!(c.models[0].default_loras[1].multiplier, 1.0);
     }
 }

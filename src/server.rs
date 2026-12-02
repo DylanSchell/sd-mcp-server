@@ -43,7 +43,10 @@ impl ServerHandler for SdMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(
                 "Generate and edit images via a stable-diffusion.cpp backend. \
-                 Results return asset URLs (never base64) that clients can fetch.",
+                 Results return asset URLs (never base64) that clients can fetch. \
+                 Each model may offer LoRA adapters: call list_loras to see their \
+                 `path` values, and omit the `lora` argument to use a model's \
+                 configured defaults.",
             )
     }
 

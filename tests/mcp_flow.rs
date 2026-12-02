@@ -1,21 +1,38 @@
 //! Integration tests exercising the MCP server against a mock
 //! OpenAI-compatible backend. These run without a live llama-swap.
 //!
-//! A mock backend serves `/v1/images/generations` and `/v1/images/edits`,
-//! returning a tiny valid PNG. The MCP server is started over streamable HTTP
-//! on an ephemeral port; tests drive it with raw JSON-RPC over HTTP.
+//! A mock backend serves `/v1/images/generations`, `/v1/images/edits` and
+//! `/sdapi/v1/loras`, returning a tiny valid PNG. The MCP server is started
+//! over streamable HTTP on an ephemeral port; tests drive it with raw JSON-RPC
+//! over HTTP.
 
 use axum::{
     Router,
-    extract::Multipart,
+    extract::{Multipart, Query},
     routing::{get, post},
 };
 use http::StatusCode;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use sd_mcp_server::{assets::AssetStore, client::SdClient, config::Config, server::SdMcpServer, tools::ToolContext};
+use sd_mcp_server::{
+    assets::AssetStore,
+    client::SdClient,
+    config::Config,
+    loras::LoraCache,
+    native::Lora,
+    server::SdMcpServer,
+    tools::ToolContext,
+};
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tower_http::services::ServeDir;
 
 /// A valid small PNG used as the mock backend's output. Generated at runtime
@@ -47,14 +64,22 @@ fn markdown_image_url(text: &str) -> Option<String> {
 /// A mock backend recording the last generation / edit request body.
 #[derive(Clone, Default)]
 struct MockBackend {
-    last_generation_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    last_edit_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    last_generation_prompt: Arc<Mutex<Option<String>>>,
+    last_edit_prompt: Arc<Mutex<Option<String>>>,
+    /// How many LoRA discovery requests arrived, and for which model. Used to
+    /// prove the TTL cache suppresses repeat upstream calls.
+    lora_requests: Arc<AtomicUsize>,
+    last_lora_model: Arc<Mutex<Option<String>>>,
+    /// When true, LoRA discovery fails the way llama-swap fails for a model it
+    /// does not route (HTTP 404, `no router for requested model`).
+    loras_unroutable: bool,
 }
 
 impl MockBackend {
     fn router(self) -> Router {
         let gen_state = self.clone();
         let edit_state = self.clone();
+        let lora_state = self.clone();
         Router::new()
             .route("/v1/images/generations", post(move |body: axum::body::Bytes| {
                 let s = gen_state.clone();
@@ -88,6 +113,33 @@ impl MockBackend {
                     (StatusCode::OK, axum::Json(resp))
                 }
             }))
+            .route(
+                "/sdapi/v1/loras",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let s = lora_state.clone();
+                    async move {
+                        s.lora_requests.fetch_add(1, Ordering::SeqCst);
+                        *s.last_lora_model.lock().unwrap() = q.get("model").cloned();
+                        let (status, body) = if s.loras_unroutable {
+                            (
+                                StatusCode::NOT_FOUND,
+                                json!({"error": {"message": "no router for requested model"}}),
+                            )
+                        } else {
+                            // Relative paths, exactly like a real backend: the
+                            // server under test must absolutize them.
+                            (
+                                StatusCode::OK,
+                                json!([
+                                    {"name": "Style A", "path": "style_a.safetensors", "display_path": "style_a.safetensors"},
+                                    {"name": "Face B", "path": "nested/face_b.safetensors", "display_path": "nested/face_b.safetensors"}
+                                ]),
+                            )
+                        };
+                        (status, axum::Json(body))
+                    }
+                }),
+            )
             .route("/health", get(|| async { "ok" }))
     }
 }
@@ -109,6 +161,12 @@ fn make_context(temp: &std::path::Path) -> ToolContext {
                 default_format: Some("png".to_string()),
                 native_defaults: json!({"sample_params": {"sample_steps": 8}}),
                 description: None,
+                lora_dir: Some("/data/loras/qwen".to_string()),
+                default_loras: vec![Lora {
+                    path: "style_a.safetensors".to_string(),
+                    multiplier: 0.7,
+                    is_high_noise: None,
+                }],
             },
             sd_mcp_server::config::ModelConfig {
                 name: "z-image-turbo".to_string(),
@@ -118,6 +176,7 @@ fn make_context(temp: &std::path::Path) -> ToolContext {
                 default_format: None,
                 native_defaults: Value::Null,
                 description: None,
+                ..Default::default()
             },
         ],
         ..Config::default()
@@ -129,12 +188,21 @@ fn make_context(temp: &std::path::Path) -> ToolContext {
         config.asset_prefix.clone(),
     )
     .expect("asset store");
-    ToolContext { config, client, assets }
+    ToolContext {
+        config,
+        client,
+        assets,
+        loras: Arc::new(LoraCache::new(Duration::from_secs(60))),
+    }
 }
 
 /// Start the mock backend and return its base URL.
 async fn start_mock() -> (MockBackend, String) {
-    let backend = MockBackend::default();
+    start_mock_with(MockBackend::default()).await
+}
+
+/// Start a specifically configured mock backend and return its base URL.
+async fn start_mock_with(backend: MockBackend) -> (MockBackend, String) {
     let router = backend.clone().router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -165,6 +233,7 @@ async fn start_mcp(temp: &std::path::Path, upstream: &str) -> String {
             config.config.asset_prefix.clone(),
         )
         .unwrap(),
+        loras: config.loras.clone(),
     };
     let mcp_service: StreamableHttpService<SdMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -237,6 +306,7 @@ async fn initialize_and_list_tools() {
     assert!(names.contains(&"generate_image"));
     assert!(names.contains(&"edit_image"));
     assert!(names.contains(&"list_models"));
+    assert!(names.contains(&"list_loras"));
     drop(mock);
 }
 
@@ -359,6 +429,160 @@ async fn list_models_tool() {
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("qwen-image-2.1-turbo"), "{text}");
     assert!(text.contains("z-image-turbo"), "{text}");
+    // Default LoRAs are advertised here so a client learns they exist without
+    // paying a discovery round-trip.
+    assert!(text.contains("default loras: style_a (0.7)"), "{text}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn list_loras_reports_absolute_paths_and_caches() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let call = rpc(&base, json!({
+        "jsonrpc":"2.0","id":8,"method":"tools/call",
+        "params":{"name":"list_loras","arguments":{"model":"qwen-image-2.1-turbo"}}
+    })).await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    let text = call["result"]["content"][0]["text"].as_str().unwrap().to_string();
+
+    // Reported names, and paths absolutized against the model's lora_dir —
+    // sd-server rejects the relative form the backend actually returns.
+    assert!(text.contains("Style A"), "{text}");
+    assert!(
+        text.contains("path: /data/loras/qwen/style_a.safetensors"),
+        "{text}"
+    );
+    assert!(
+        text.contains("path: /data/loras/qwen/nested/face_b.safetensors"),
+        "{text}"
+    );
+    // The configured defaults are called out.
+    assert!(text.contains("style_a (0.7)"), "{text}");
+    assert_eq!(mock.last_lora_model.lock().unwrap().as_deref(), Some("qwen-image-2.1-turbo"));
+    assert_eq!(mock.lora_requests.load(Ordering::SeqCst), 1);
+
+    // A second call is served from the cache.
+    let again = rpc(&base, json!({
+        "jsonrpc":"2.0","id":9,"method":"tools/call",
+        "params":{"name":"list_loras","arguments":{"model":"qwen-image-2.1-turbo"}}
+    })).await;
+    assert_eq!(again["result"]["isError"], false, "{again}");
+    assert!(
+        again["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cache"),
+        "{}",
+        again
+    );
+    assert_eq!(mock.lora_requests.load(Ordering::SeqCst), 1, "cached call must not hit upstream");
+
+    // refresh:true bypasses the cache.
+    let refreshed = rpc(&base, json!({
+        "jsonrpc":"2.0","id":10,"method":"tools/call",
+        "params":{"name":"list_loras","arguments":{"model":"qwen-image-2.1-turbo","refresh":true}}
+    })).await;
+    assert_eq!(refreshed["result"]["isError"], false, "{refreshed}");
+    assert_eq!(mock.lora_requests.load(Ordering::SeqCst), 2, "refresh must hit upstream");
+
+    drop(mock);
+}
+
+#[tokio::test]
+async fn list_loras_falls_back_to_config_when_model_is_unroutable() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock_with(MockBackend {
+        loras_unroutable: true,
+        ..Default::default()
+    })
+    .await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    // A 404 from the front door is reported, not raised: the tool still tells
+    // the client what it can use.
+    let call = rpc(&base, json!({
+        "jsonrpc":"2.0","id":11,"method":"tools/call",
+        "params":{"name":"list_loras","arguments":{"model":"qwen-image-2.1-turbo"}}
+    })).await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    let text = call["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("discovery"), "{text}");
+    assert!(text.contains("no router for requested model"), "{text}");
+    assert!(text.contains("style_a (0.7)"), "{text}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn generate_applies_default_loras_and_request_replaces_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    // No `lora` argument: the model's default_loras apply, absolutized.
+    rpc(&base, json!({
+        "jsonrpc":"2.0","id":12,"method":"tools/call",
+        "params":{"name":"generate_image","arguments":{"prompt":"bare","model":"qwen-image-2.1-turbo"}}
+    })).await;
+    let prompt = mock.last_generation_prompt.lock().unwrap().clone().unwrap();
+    assert!(
+        prompt.contains(r#""path":"/data/loras/qwen/style_a.safetensors""#),
+        "{prompt}"
+    );
+    assert!(prompt.contains("0.7"), "{prompt}");
+
+    // Explicit `lora` replaces the defaults rather than adding to them.
+    rpc(&base, json!({
+        "jsonrpc":"2.0","id":13,"method":"tools/call",
+        "params":{"name":"generate_image","arguments":{
+            "prompt":"chosen","model":"qwen-image-2.1-turbo",
+            "lora":[{"path":"/abs/chosen.safetensors","multiplier":0.25}]
+        }}
+    })).await;
+    let prompt = mock.last_generation_prompt.lock().unwrap().clone().unwrap();
+    assert!(prompt.contains("/abs/chosen.safetensors"), "{prompt}");
+    assert!(!prompt.contains("style_a"), "defaults must not leak in: {prompt}");
+
+    drop(mock);
+}
+
+#[tokio::test]
+async fn generate_image_edit_shares_lora_handling() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mock, mock_url) = start_mock().await;
+    let base = start_mcp(temp.path(), &mock_url).await;
+
+    let gen = rpc(&base, json!({
+        "jsonrpc":"2.0","id":14,"method":"tools/call",
+        "params":{"name":"generate_image","arguments":{"prompt":"src","model":"qwen-image-2.1-turbo"}}
+    })).await;
+    let src_url = markdown_image_url(gen["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("expected a markdown image embed");
+
+    // An edit that opts out of LoRAs entirely must send none, even though the
+    // model declares defaults.
+    let edit = rpc(&base, json!({
+        "jsonrpc":"2.0","id":15,"method":"tools/call",
+        "params":{"name":"edit_image","arguments":{
+            "prompt":"plain pass","model":"qwen-image-2.1-turbo","image":src_url,"lora":[]
+        }}
+    })).await;
+    assert_eq!(edit["result"]["isError"], false, "{edit}");
+    let prompt = mock.last_edit_prompt.lock().unwrap().clone().unwrap();
+    assert!(!prompt.contains("\"lora\""), "lora: [] must send no LoRAs: {prompt}");
+
+    // Without `lora`, the edit gets the defaults like any other request.
+    rpc(&base, json!({
+        "jsonrpc":"2.0","id":16,"method":"tools/call",
+        "params":{"name":"edit_image","arguments":{
+            "prompt":"with loras","model":"qwen-image-2.1-turbo","image":src_url
+        }}
+    })).await;
+    let prompt = mock.last_edit_prompt.lock().unwrap().clone().unwrap();
+    assert!(prompt.contains("/data/loras/qwen/style_a.safetensors"), "{prompt}");
+
     drop(mock);
 }
 

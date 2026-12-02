@@ -13,16 +13,22 @@ the generated images.
 
 ## Features
 
-- **Two MCP tools**:
+- **MCP tools**:
   - `generate_image` — text-to-image (`POST /v1/images/generations`)
   - `edit_image` — image edit / img2img (`POST /v1/images/edits`)
   - `list_models` — list the image models this server can route to
+  - `list_loras` — list the LoRAs a model can load, with ready-to-use paths
 - **Model routing** by the `model` field in the request; llama-swap dispatches
   to the right sd.cpp instance. Aliases (e.g. `dall-e-3` → `qwen-image-2.1-turbo`)
   are resolved via config.
 - **Native sd.cpp controls** via the `<sd_cpp_extra_args>{...}</sd_cpp_extra_args>`
   prompt extension: `steps`, `seed`, `cfg_scale`, `sampler`, `scheduler`,
   `negative_prompt`, `strength`, and `lora`.
+- **LoRA discovery and defaults**: LoRAs come from the backend
+  (`GET /sdapi/v1/loras`, cached per model), each model can declare
+  `default_loras` that apply unless a call overrides them, and relative LoRA
+  paths are rewritten to absolute so sd-server accepts them — see
+  [LoRAs](#loras).
 - **Asset server** serves generated images over HTTP. Tool results return the
   full-resolution image as an asset **URL** and MCP resource link, plus an
   **inline JPEG preview** (`image` content block) at the image's **full
@@ -63,7 +69,8 @@ Key fields:
 | `asset_prefix` | URL path prefix for the asset server (default `/assets`) |
 | `default_model` | Model used when a tool call omits `model` |
 | `timeout_secs` | Upstream request timeout (default 600) |
-| `models[]` | Per-model: `name`, `aliases`, `supports_edit`, `default_size`, `default_format`, `native_defaults`, `description` |
+| `models[]` | Per-model: `name`, `aliases`, `supports_edit`, `default_size`, `default_format`, `native_defaults`, `description`, `lora_dir`, `default_loras` |
+| `lora_cache_ttl_secs` | How long a discovered LoRA listing is cached per model (default 60; `0` disables caching) |
 | `allowed_hosts` | Allowed `Host` header values for `/mcp`. Defaults to the loopback set (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`). Entries may be hostnames or `host:port` (e.g. `omv.schell.io`, `omv.schell.io:8084`). An **empty list disables the check** (any Host allowed) — useful behind a reverse proxy.
 
 ## Run
@@ -115,6 +122,9 @@ A `docker-compose.yml` example is included.
 | `output_compression` | integer | 0–100 |
 | `negative_prompt`, `seed`, `steps`, `cfg_scale`, `sampler`, `scheduler`, `lora` | — | Native sd.cpp params via `sd_cpp_extra_args` |
 
+`lora` is `[{path, multiplier?, is_high_noise?}]`; see [LoRAs](#loras) for which
+`path` values are valid and what happens when you omit it.
+
 ### `edit_image`
 
 Same as above, plus:
@@ -127,6 +137,48 @@ Same as above, plus:
 
 Only models with `supports_edit: true` accept `edit_image`.
 
+### `list_loras`
+
+| Arg | Type | Notes |
+| --- | --- | --- |
+| `model` | string | Model name or alias; defaults to `default_model` |
+| `refresh` | boolean | Skip the cache and re-query the backend (default `false`) |
+
+Reports each adapter's display name and the exact `path` to send, plus which
+LoRAs this model applies by default. A model llama-swap does not route (404
+`no router for requested model`) is reported as a discovery failure next to the
+configured defaults rather than as a tool error.
+
+## LoRAs
+
+sd.cpp accepts LoRAs only as structured fields — `<lora:name>` prompt tags are
+not parsed, and a top-level `lora` field on the OpenAI endpoints is **silently
+ignored**. They must travel inside `sd_cpp_extra_args`, which is where this
+server puts them (`lora[].path`, `lora[].multiplier`, `lora[].is_high_noise`).
+
+Two behaviours of a LoRA directory behind llama-swap are worth knowing:
+
+1. **Discovery is a separate endpoint.** Only `GET /sdapi/v1/loras?model=<id>`
+   is proxied for sd.cpp models (`/sdapi/v1/samplers`, `/sdcpp/v1/*` and
+   friends are not). llama-swap routes it like an inference request, so a model
+   that is not resident is loaded to answer — which is why `list_loras` is its
+   own tool with a TTL cache instead of part of `tools/list` or `list_models`.
+2. **Reported paths are not directly usable.** `/sdapi/v1/loras` returns paths
+   relative to the backend's `--lora-model-dir`, but at request time sd-server
+   resolves relative paths against its own working directory and rejects ones
+   it cannot reach:
+
+   ```
+   HTTP 500 {"error":"file model read denied for 'style.safetensors'"}
+   ```
+
+   Absolute paths are accepted, so set `lora_dir` per model and this server
+   absolutizes every path it sends — discovered or configured. `list_loras`
+   prints the absolute form so clients can copy it verbatim.
+
+Precedence: omit `lora` and the model's `default_loras` apply; supply a
+non-empty `lora` array and it **replaces** them; send `lora: []` for none.
+
 ## Testing
 
 ```bash
@@ -135,8 +187,10 @@ cargo test
 
 The integration tests spin up a mock OpenAI-compatible backend and drive the
 full MCP flow over streamable HTTP, covering `initialize`, `tools/list`,
-`generate_image`, `edit_image`, `list_models`, and the non-edit-model guard —
-without needing a live llama-swap.
+`generate_image`, `edit_image`, `list_models`, `list_loras` (including the
+TTL cache and `refresh`), LoRA defaults and their replacement by an explicit
+`lora` argument, and the non-edit-model guard — without needing a live
+llama-swap.
 
 ## License
 

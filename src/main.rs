@@ -7,9 +7,16 @@
 //! Configuration is loaded from a YAML file (path via `--config` or the
 //! `SD_MCP_CONFIG` env var).
 
-use sd_mcp_server::{assets::AssetStore, client::SdClient, config::Config, server::SdMcpServer, tools::ToolContext};
+use sd_mcp_server::{
+    assets::AssetStore,
+    client::SdClient,
+    config::Config,
+    loras::LoraCache,
+    server::SdMcpServer,
+    tools::ToolContext,
+};
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -46,8 +53,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let config = Config::load(&args.config)?;
     info!(base_url = %config.base_url, models = config.models.len(), "loaded config");
-    // Take `allowed_hosts` before `config` is moved into the tool context.
+    // Take these before `config` is moved into the tool context.
     let allowed_hosts = config.allowed_hosts.clone();
+    let lora_cache_ttl = Duration::from_secs(config.lora_cache_ttl_secs);
 
     let client = SdClient::new(&config)?;
     let assets = AssetStore::new(
@@ -59,6 +67,9 @@ async fn main() -> Result<()> {
         config,
         client,
         assets,
+        // Shared across sessions so LoRA discovery is paid once per TTL, not
+        // once per MCP client.
+        loras: Arc::new(LoraCache::new(lora_cache_ttl)),
     };
 
     let bind_addr: SocketAddr = match args.bind {

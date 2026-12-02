@@ -74,10 +74,43 @@ pub struct Lora {
     pub path: String,
     #[serde(default = "default_lora_multiplier")]
     pub multiplier: f64,
+    /// Apply this LoRA only to the high-noise stage of a two-stage model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_high_noise: Option<bool>,
 }
 
 fn default_lora_multiplier() -> f64 {
     1.0
+}
+
+/// Resolve a LoRA path against a model's configured `lora_dir`.
+///
+/// `GET /sdapi/v1/loras` reports paths relative to the LoRA directory the
+/// backend was started with (`--lora-model-dir`), but at request time
+/// sd-server resolves relative paths against its own **working directory**
+/// and rejects anything outside an allowed root with
+/// `file model read denied for '<path>'`. Absolute paths are accepted, so when
+/// a model declares a `lora_dir` we rewrite relative paths to absolute.
+///
+/// Absolute paths — and relative paths when no `lora_dir` is configured — pass
+/// through untouched (trimmed).
+pub fn resolve_lora_path(lora_dir: Option<&str>, path: &str) -> String {
+    let path = path.trim();
+    if path.is_empty() || is_absolute_path(path) {
+        return path.to_string();
+    }
+    match lora_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(dir) => format!("{}/{}", dir.trim_end_matches('/'), path),
+        None => path.to_string(),
+    }
+}
+
+/// True for POSIX absolute, Windows drive-letter, and UNC paths.
+fn is_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 impl NativeParams {
@@ -183,6 +216,46 @@ mod tests {
         let prompt = embed_extra_args("a cat", Some(&args));
         assert!(prompt.starts_with("a cat <sd_cpp_extra_args>"));
         assert!(prompt.ends_with("</sd_cpp_extra_args>"));
+    }
+
+    #[test]
+    fn lora_paths_resolve_against_lora_dir() {
+        let dir = Some("/data/loras/qwen");
+        assert_eq!(
+            resolve_lora_path(dir, "cat_style.safetensors"),
+            "/data/loras/qwen/cat_style.safetensors"
+        );
+        // Trailing slash on the dir must not double up.
+        assert_eq!(
+            resolve_lora_path(Some("/data/loras/qwen/"), "cat.safetensors"),
+            "/data/loras/qwen/cat.safetensors"
+        );
+        // Absolute paths are left alone — sd-server only accepts those.
+        assert_eq!(
+            resolve_lora_path(dir, "/elsewhere/cat.safetensors"),
+            "/elsewhere/cat.safetensors"
+        );
+        // No dir configured: pass through, even though sd-server may reject it.
+        assert_eq!(resolve_lora_path(None, "cat.safetensors"), "cat.safetensors");
+        // Windows forms count as absolute.
+        assert!(is_absolute_path("C:\\loras\\cat.safetensors"));
+        assert!(is_absolute_path("\\\\nas\\share\\cat.safetensors"));
+    }
+
+    #[test]
+    fn lora_serializes_without_high_noise_when_unset() {
+        let n = NativeParams {
+            lora: Some(vec![Lora {
+                path: "/x/a.safetensors".into(),
+                multiplier: 0.6,
+                is_high_noise: None,
+            }]),
+            ..Default::default()
+        };
+        let args = n.to_extra_args_json().unwrap();
+        assert!(args.contains("\"path\":\"/x/a.safetensors\""), "{args}");
+        assert!(args.contains("\"multiplier\":0.6"), "{args}");
+        assert!(!args.contains("is_high_noise"), "{args}");
     }
 
     #[test]

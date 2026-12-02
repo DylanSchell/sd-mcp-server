@@ -10,6 +10,7 @@
 pub mod assets;
 pub mod client;
 pub mod config;
+pub mod loras;
 pub mod native;
 pub mod server;
 pub mod thumbnail;

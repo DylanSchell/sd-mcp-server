@@ -8,6 +8,10 @@
 //! Responses carry `data[].b64_json`. This client returns the raw base64 to
 //! the caller, which decodes and writes the bytes to the asset store; it never
 //! embeds base64 into MCP responses.
+//!
+//! Beyond the two generation endpoints, llama-swap proxies exactly one
+//! discovery endpoint for sd.cpp backends — `GET /sdapi/v1/loras?model=<id>` —
+//! which is how available LoRAs are reported (`list_loras`).
 
 use std::time::Duration;
 
@@ -34,6 +38,24 @@ pub struct ImageResponse {
     pub output_format: Option<String>,
     #[serde(default)]
     pub data: Vec<ImageDataItem>,
+}
+
+/// One LoRA as reported by `GET /sdapi/v1/loras`.
+///
+/// `path` is relative to the backend's LoRA directory and must usually be
+/// absolutized (see [`crate::native::resolve_lora_path`]) before it can be sent
+/// back in a generation request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoraInfo {
+    /// Display name derived from the file stem.
+    #[serde(default)]
+    pub name: String,
+    /// Selection id to send in structured LoRA requests.
+    #[serde(default)]
+    pub path: String,
+    /// Human-readable relative (or disambiguating absolute) path. Display only.
+    #[serde(default)]
+    pub display_path: Option<String>,
 }
 
 /// Client for the OpenAI-compatible front door.
@@ -128,6 +150,46 @@ impl SdClient {
             .await
             .context("request to /v1/images/edits failed")?;
         self.parse_response(resp).await
+    }
+
+    /// GET `/sdapi/v1/loras?model=<model>` — LoRA discovery for an sd.cpp model.
+    ///
+    /// llama-swap routes this like an inference request: if the model is not
+    /// resident it is **loaded** to answer, and models llama-swap does not know
+    /// answer 404 `no router for requested model`. Callers should therefore keep
+    /// this off the `tools/list` path and cache the result.
+    pub async fn list_loras(&self, model: &str) -> Result<Vec<LoraInfo>> {
+        let url = format!(
+            "{}/sdapi/v1/loras?model={}",
+            self.base_url,
+            url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>()
+        );
+        let resp = self
+            .auth(self.client.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("request to {url} failed"))?;
+
+        let status = resp.status();
+        let body = resp.bytes().await.context("failed to read lora response body")?;
+        if !status.is_success() {
+            // The caller names the model, so keep the model out of the message
+            // to avoid "discovery for `x` failed for `x`"-style doubling.
+            anyhow::bail!("HTTP {status}: {}", extract_error(&body));
+        }
+        // A backend started without a LoRA directory answers an empty body or
+        // bare `null`; both mean "none available".
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Vec::new());
+        }
+        let parsed: Value = serde_json::from_slice(&body)
+            .with_context(|| format!("failed to parse lora list: {}", extract_error(&body)))?;
+        if parsed.is_null() {
+            return Ok(Vec::new());
+        }
+        let loras: Vec<LoraInfo> =
+            serde_json::from_value(parsed).context("lora list is not an array")?;
+        Ok(loras)
     }
 
     /// Parse a response, surfacing backend error messages.
