@@ -195,3 +195,7 @@ llama-swap.
 ## License
 
 MIT
+
+## Links
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/dylanschell-sd-mcp-server-psm2t3?v=c48961be6c2c22968a0678559e9cb9f6)](https://m8ven.ai/mcp/dylanschell-sd-mcp-server-psm2t3?s=readme)
